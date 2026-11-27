@@ -1,0 +1,7 @@
+dados/
+saida/
+__pycache__/
+*.csv
+*.parquet
+*.xlsx
+!dados_modelo.xlsx
