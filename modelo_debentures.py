@@ -1,25 +1,28 @@
 """
-MODELO DE QUEDA DE DEBÊNTURES - um arquivo, um Excel, roda sozinho 3x por dia.
+MODELO DE QUEDA DE DEBÊNTURES - lê os dados (Excel ou parquets) e roda sozinho 3x por dia.
 
-  python modelo_debentures.py              fica rodando: lê o Excel e roda os dois modelos nos HORARIOS (e uma vez ao abrir)
+  python modelo_debentures.py              fica rodando: nos HORARIOS (e uma vez ao abrir) atualiza os dados públicos
+                                           (coleta_dados.py), lê os dados e roda os dois modelos
   python modelo_debentures.py --agora      roda uma vez e sai
   python modelo_debentures.py --backtest   roda uma vez com a qualidade fora da amostra (saida/backtest*.txt)
   python modelo_debentures.py --instalar   começa sozinho sempre que o Windows ligar (atalho na pasta Inicializar)
   python modelo_debentures.py --desinstalar  tira o atalho
-  python modelo_debentures.py --modelo     recria o Excel com as abas, colunas e 2-3 linhas FICTÍCIAS
-  ... --excel C:/caminho/outro.xlsx        usa outro Excel
+  python modelo_debentures.py --modelo     recria o exemplo com as tabelas, colunas e 2-3 linhas FICTÍCIAS
+  ... --dados C:/caminho/dados.xlsx  ou  --dados C:/caminho/pasta_parquet   usa outros dados
+  ... --sem-coleta                         não atualiza os dados públicos antes (só lê o que já tem)
 
-Entrada: EXCEL (abaixo), uma aba por tabela; aba LEIA-ME descreve cada uma. Aba com mais de 1.048.576 linhas:
-divida em nome, nome_2, nome_3... (são juntadas). Saídas em saida/ (log.txt guarda o histórico das rodadas):
+Entrada: FONTE (abaixo). Excel: uma aba por tabela (aba LEIA-ME descreve cada uma; aba com mais de 1.048.576 linhas
+vai em nome, nome_2...). Pasta: um arquivo tabela.parquet por tabela (mais rápido para muitos dados).
+Saídas em saida/ (log.txt guarda o histórico das rodadas):
   lista_risco_AAAA-MM.csv   MENSAL: chance de cair > 5% além das parecidas (indexador x duration) em 3 meses.
                             Média dos rankings de uma logística (com ação / sem ação) e um LightGBM, retreinados só com o
                             passado. Top 10% VERMELHO, próximos 20% AMARELO. termometro_AAAA-MM.txt = fase do mercado.
   alertas_AAAA-MM-DD.csv    DIÁRIO: DIREÇÃO, não volatilidade - chance de a marca ANBIMA TERMINAR os próximos 40 dias
                             úteis >= 3% abaixo (relativa às parecidas), só para quem ainda não está caindo.
                             ALERTA = P(cai) >= 0,4 e P(cai | anda) >= 0,6; atenção = P(cai) >= 0,3 e P(cai | anda) >= 0,6.
-Precisa de: pip install pandas numpy lightgbm openpyxl pyarrow. Resultados são backtests, não recomendação.
+Precisa de: pip install pandas numpy lightgbm openpyxl xlsxwriter pyarrow requests. Resultados são backtests, não recomendação.
 """
-import argparse, contextlib, io, os, sys, time, traceback
+import argparse, contextlib, io, os, re, sys, time, traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 import numpy as np
@@ -27,9 +30,10 @@ import pandas as pd
 import lightgbm as lgb
 
 AQUI = Path(__file__).resolve().parent
-EXCEL = AQUI / 'dados_debentures.xlsx'               # o Excel com os dados (troque o caminho se quiser)
+FONTE = AQUI / 'dados_debentures.xlsx'               # os dados: um Excel, ou uma pasta de parquets (ex.: AQUI / 'dados_debentures')
 HORARIOS = ['08:00', '13:00', '19:00']               # quando roda sozinho
-DADOS, SAIDA = AQUI / 'dados', AQUI / 'saida'         # dados/ = cópia de trabalho do Excel (gerada sozinha)
+COLETAR = True                                       # antes de cada rodada, atualiza os dados com coleta_dados.py (se existir)
+DADOS, SAIDA = AQUI / 'dados', AQUI / 'saida'         # dados/ = cópia de trabalho (gerada sozinha)
 
 
 # ================================================================== MODELO MENSAL
@@ -681,42 +685,70 @@ EXEMPLO = {
 }
 
 
-def modelo(f):
-    with pd.ExcelWriter(f) as w:
+def normaliza(x):
+    """Tipos certos por coluna: datas, códigos (texto), números (aceita vírgula decimal)."""
+    x = x.copy(); x.columns = x.columns.astype(str).str.strip().str.lower()
+    for c in x:
+        if c.startswith('data') or c == 'vencimento':
+            x[c] = data(x[c].astype(str))
+        elif c in IDS:
+            x[c] = x[c].astype(str).str.strip().where(x[c].notna())
+        else:
+            x[c] = num(x[c].astype(object))
+    if 'cnpj_raiz' in x:
+        x['cnpj_raiz'] = raiz(x.cnpj_raiz)
+    return x
+
+
+def le_tabelas(fonte):
+    """Excel (.xlsx, uma aba por tabela; aba grande dividida em nome, nome_2...) ou pasta com um .parquet por tabela."""
+    fonte = Path(fonte)
+    if fonte.suffix.lower() != '.xlsx':
+        return {k: pd.read_parquet(fonte / f'{k}.parquet') for k in ABAS if (fonte / f'{k}.parquet').exists()}
+    if not fonte.exists():
+        return {}
+    xl = pd.read_excel(fonte, sheet_name=None, dtype={c: str for c in IDS})
+    return {k: pd.concat([v for n, v in xl.items() if n == k or re.fullmatch(rf'{k}_\d+', n)], ignore_index=True)
+            for k in ABAS if k in xl}
+
+
+def grava_tabelas(fonte, T):
+    """Grava no mesmo formato (Excel ou pasta de parquets); troca o arquivo só no fim, nunca fica pela metade."""
+    fonte = Path(fonte)
+    T = {k: normaliza(pd.DataFrame(columns=c) if T.get(k) is None else T[k]).reindex(columns=c) for k, (_, c, _) in ABAS.items()}
+    if fonte.suffix.lower() != '.xlsx':
+        fonte.mkdir(parents=True, exist_ok=True)
+        for k, x in T.items():
+            x.to_parquet(fonte / f'{k}.tmp', index=False); (fonte / f'{k}.tmp').replace(fonte / f'{k}.parquet')
+        return
+    tmp = fonte.with_name(fonte.stem + '.tmp.xlsx')
+    with pd.ExcelWriter(tmp, engine='xlsxwriter') as w:
         pd.DataFrame([(k, u, ', '.join(c), d) for k, (u, c, d) in ABAS.items()],
                      columns=['aba', 'usada_por', 'colunas', 'descricao']).to_excel(w, sheet_name='LEIA-ME', index=False)
-        for k, (_, c, _) in ABAS.items():
-            x = pd.DataFrame(EXEMPLO[k], columns=c)
-            for col in c:
-                if col.startswith('data') or col == 'vencimento':
-                    x[col] = pd.to_datetime(x[col])
-            x.to_excel(w, sheet_name=k, index=False)
-    print(f'modelo em {f} (linhas fictícias)')
+        for k, x in T.items():
+            for i in range(0, max(len(x), 1), 1_000_000):
+                x.iloc[i:i + 1_000_000].to_excel(w, sheet_name=k if i == 0 else f'{k}_{i // 1_000_000 + 1}', index=False)
+    tmp.replace(fonte)
 
 
-def carrega(excel):
-    """Lê o Excel e grava dados/ (cópia de trabalho) no formato que os dois modelos leem."""
+def modelo(fonte):
+    grava_tabelas(fonte, {k: pd.DataFrame(v, columns=ABAS[k][1]) for k, v in EXEMPLO.items()})
+    print(f'exemplo em {fonte} (linhas fictícias)')
+
+
+def carrega(fonte):
+    """Lê o Excel/parquets e grava dados/ (cópia de trabalho) no formato que os dois modelos leem."""
     DADOS.mkdir(exist_ok=True)
-    xl = pd.read_excel(excel, sheet_name=None, dtype={c: str for c in IDS})
+    T = le_tabelas(fonte)
     for k, (_, cols, _) in ABAS.items():
-        partes = [v for n, v in xl.items() if n == k or n.startswith(k + '_') and n[len(k) + 1:].isdigit()]
-        if not partes:
+        if k not in T or not len(T[k]):
             if k in ('cadastro_debentures', 'precos_debentures'):
-                raise ValueError(f'falta a aba {k}')
-            print(f'  {k}: não veio (opcional)'); (DADOS / f'{k}.csv').unlink(missing_ok=True); continue
-        x = pd.concat(partes, ignore_index=True); x.columns = x.columns.str.strip().str.lower()
+                raise ValueError(f'falta a tabela {k} em {fonte}')
+            print(f'  {k}: vazio (opcional)'); (DADOS / f'{k}.csv').unlink(missing_ok=True); continue
+        x = normaliza(T[k])
         falta = [c for c in cols if c not in x]
         if falta:
             raise ValueError(f'{k}: faltam as colunas {falta}')
-        for c in x:
-            if c.startswith('data') or c == 'vencimento':
-                x[c] = data(x[c].astype(str))
-            elif c in IDS:
-                x[c] = x[c].astype(str).str.strip()
-            else:
-                x[c] = num(x[c].astype(object))
-        if 'cnpj_raiz' in x:
-            x['cnpj_raiz'] = raiz(x.cnpj_raiz)
         if k == 'marcas_diarias':
             x.to_parquet(DADOS / 'marcas_diarias.parquet', index=False)
         else:
@@ -742,9 +774,15 @@ class Tee(io.TextIOBase):
 def roda(backtest_tambem=False):
     SAIDA.mkdir(exist_ok=True)
     with open(SAIDA / 'log.txt', 'a', encoding='utf-8') as log, contextlib.redirect_stdout(Tee(sys.__stdout__, log)):
-        print(f'\n===== {datetime.now():%d/%m/%Y %H:%M} | lendo {EXCEL}')
+        print(f'\n===== {datetime.now():%d/%m/%Y %H:%M} | lendo {FONTE}')
         try:
-            carrega(EXCEL)
+            if COLETAR and (AQUI / 'coleta_dados.py').exists():
+                try:
+                    import coleta_dados
+                    coleta_dados.atualiza(FONTE)
+                except Exception as e:                          # sem internet / Excel aberto: segue com o que já tem
+                    print(f'coleta falhou ({type(e).__name__}: {e}); usando os dados como estão')
+            carrega(FONTE)
             print('\n--- MODELO MENSAL')
             D, P, C, diario = prepara()
             if backtest_tambem:
@@ -786,20 +824,22 @@ ATALHO = Path(os.environ.get('APPDATA', '')) / 'Microsoft' / 'Windows' / 'Start 
 
 def instalar():
     pyw = Path(sys.executable).with_name('pythonw.exe')
-    ATALHO.write_text(f'@start "" "{pyw if pyw.exists() else sys.executable}" "{Path(__file__).resolve()}" --excel "{EXCEL}"\n', encoding='utf-8')
+    ATALHO.write_text(f'@start "" "{pyw if pyw.exists() else sys.executable}" "{Path(__file__).resolve()}" --dados "{FONTE}"\n', encoding='utf-8')
     print(f'instalado: {ATALHO}\nvai começar sozinho (sem janela) quando o Windows ligar; para começar já, rode sem argumentos.')
 
 
 if __name__ == '__main__':
-    a = argparse.ArgumentParser(description='Modelo de queda de debêntures (Excel -> saida/)')
-    for o in ('agora', 'backtest', 'instalar', 'desinstalar', 'modelo'):
-        a.add_argument(f'--{o}', action='store_true')
-    a.add_argument('--excel', help='outro Excel (padrão: EXCEL no topo do arquivo)')
+    a = argparse.ArgumentParser(description='Modelo de queda de debêntures (dados -> saida/)')
+    for o in ('agora', 'backtest', 'instalar', 'desinstalar', 'modelo', 'sem_coleta'):
+        a.add_argument(f'--{o.replace("_", "-")}', dest=o, action='store_true')
+    a.add_argument('--dados', help='Excel .xlsx ou pasta de parquets (padrão: FONTE no topo do arquivo)')
     a = a.parse_args()
-    if a.excel:
-        EXCEL = Path(a.excel).resolve()
+    if a.dados:
+        FONTE = Path(a.dados).resolve()
+    if a.sem_coleta:
+        COLETAR = False
     if a.modelo:
-        modelo(EXCEL)
+        modelo(FONTE)
     elif a.instalar:
         instalar()
     elif a.desinstalar:
