@@ -1,28 +1,33 @@
-# Modelo de queda de debêntures — a partir de um Excel
+# Modelo de queda de debêntures
 
-Dois modelos, alimentados por um único Excel (uma aba por tabela):
+Um arquivo Python, um Excel. Deixe rodando e ele lê o Excel e roda os dois modelos **3 vezes por dia** (08:00, 13:00, 19:00
+e uma vez ao abrir), sem você mexer em nada. É só manter o Excel atualizado.
 
-- **Mensal** (`modelo_queda_debentures.py`): ranking de risco de cada debênture cair > 5% além das parecidas
+- **Mensal** → `saida/lista_risco_AAAA-MM.csv`: ranking de risco de cada debênture cair > 5% além das parecidas
   (mesmo indexador e faixa de duration) nos próximos 3 meses. Média dos rankings de uma regressão logística
-  (com ação / sem ação) e de um LightGBM, retreinados todo ano só com o passado. Top 10% = VERMELHO, próximos 20% = AMARELO.
-- **Diário** (`alerta_diario.py`): direção, não volatilidade — chance de a marca ANBIMA terminar os próximos 40 dias
-  úteis ≥ 3% abaixo (relativa às parecidas), só para quem ainda não está caindo. ALERTA = P(cai) ≥ 0,4 e P(cai | anda) ≥ 0,6.
+  (com ação / sem ação) e de um LightGBM, retreinados só com o passado. Top 10% VERMELHO, próximos 20% AMARELO.
+- **Diário** → `saida/alertas_AAAA-MM-DD.csv`: direção, não volatilidade — chance de a marca ANBIMA terminar os próximos
+  40 dias úteis ≥ 3% abaixo (relativa às parecidas), só para quem ainda não está caindo.
+  ALERTA = P(cai) ≥ 0,4 e P(cai | anda) ≥ 0,6.
+- `saida/log.txt`: o que aconteceu em cada rodada (inclusive erros — o programa não para por causa de um erro).
 
-## Uso
+## Instalar e deixar rodando
 
 ```
 pip install pandas numpy lightgbm openpyxl pyarrow
-python roda_excel.py --modelo              # cria dados_modelo.xlsx (abas e colunas, linhas fictícias)
-python roda_excel.py meus_dados.xlsx       # roda os dois modelos -> saida/
-python roda_excel.py pasta_csv/            # o mesmo, um CSV por aba (para dados grandes)
-python roda_excel.py meus_dados.xlsx --backtest
+python modelo_debentures.py --instalar     # passa a começar sozinho (sem janela) toda vez que o Windows ligar
+python modelo_debentures.py                # começa agora e fica rodando (Ctrl+C para parar)
 ```
 
-Saídas: `saida/lista_risco_AAAA-MM.csv`, `saida/termometro_AAAA-MM.txt`, `saida/alertas_AAAA-MM-DD.csv`.
+Outros comandos: `--agora` (roda uma vez), `--backtest` (uma vez + qualidade fora da amostra), `--desinstalar`,
+`--excel C:\caminho\outro.xlsx` (outro Excel), `--modelo` (recria o Excel de exemplo). Horários e caminho do Excel
+ficam no topo do arquivo (`HORARIOS`, `EXCEL`).
 
-## Abas
+## O Excel (`dados_debentures.xlsx`)
 
-`dados_modelo.xlsx` traz todas as abas com 2-3 linhas **fictícias** e uma aba LEIA-ME.
+O arquivo do repositório tem todas as abas com 2-3 linhas **fictícias** e uma aba LEIA-ME. Substitua pelas suas.
+Obrigatórias: `cadastro_debentures` e `precos_debentures`; as outras são opcionais.
+Aba com mais de 1.048.576 linhas (limite do Excel): divida em `nome`, `nome_2`, `nome_3`...
 
 | Aba | Usada por | Colunas |
 |---|---|---|
@@ -41,10 +46,9 @@ Saídas: `saida/lista_risco_AAAA-MM.csv`, `saida/termometro_AAAA-MM.txt`, `saida
 | fatores | ambos | data, ibov, usdbrl, di5y, brent, soja, acucar, cobre, minerio |
 | cdi | mensal | data, cdi |
 
-Obrigatórias: `cadastro_debentures` e `precos_debentures`; as outras são opcionais (o modelo usa o que tiver).
-Uma aba com mais de 1.048.576 linhas vai dividida em `nome`, `nome_2`, `nome_3`...
-
 O modelo precisa de histórico (2019+, centenas de debêntures, **incluindo** as que deram default); as linhas de
 exemplo só mostram o formato. Fontes públicas: ANBIMA, B3 (BDI), CVM (CDA, IPE, balanços), SND/debentures.com.br, BCB.
+
+> Se o seu Excel tiver dados de uso restrito, não faça commit dele: aponte `EXCEL` (ou `--excel`) para um arquivo fora da pasta do repositório.
 
 Resultados são backtests, não recomendação de investimento.
