@@ -188,6 +188,9 @@ def anbima():
 def negocios(desde):
     novos = []
     for d in pd.bdate_range(max(desde, pd.Timestamp('2023-03-13')), HOJE):
+        f = CACHE / 'b3' / f'{d:%Y%m%d}.parquet'
+        if f.exists():
+            novos.append(pd.read_parquet(f)); continue
         r = get('https://arquivos.b3.com.br/bdi/table/export/csv?lang=pt-BR', tent=2,
                 post={'Name': 'Trade', 'Date': f'{d:%Y-%m-%d}', 'FinalDate': f'{d:%Y-%m-%d}', 'ClientId': '', 'Filters': {}})
         t = r.content.decode('latin1').splitlines() if r is not None else []
@@ -201,6 +204,8 @@ def negocios(desde):
         x['par'] = x.codigo.map(pu_par(d))
         g = x.dropna().assign(pv=lambda y: y.pu * y.vol).groupby('codigo').agg(pv=('pv', 'sum'), v=('vol', 'sum'), par=('par', 'last')).reset_index()
         novos.append(pd.DataFrame({'data': d, 'codigo': g.codigo, 'pct_par': g.pv / g.v / g.par * 100, 'volume_brl': g.v}))
+        if d.normalize() < HOJE.normalize():                                   # dia fechado: guarda
+            f.parent.mkdir(parents=True, exist_ok=True); novos[-1].to_parquet(f, index=False)
         print(f'\r  B3 {d.date()}', end='', flush=True)
     print()
     return pd.concat(novos) if novos else None
@@ -217,8 +222,8 @@ def cda(codigos):
             z = (arquivo(CVM + f'FI/DOC/CDA/DADOS/cda_fi_{ym}.zip', f'zip/cda_fi_{ym}.zip', renova=recente) if m.year >= 2023 else
                  arquivo(CVM + f'FI/DOC/CDA/DADOS/HIST/cda_fi_{m.year}.zip', f'zip/cda_fi_{m.year}.zip'))
             if z is None: continue
-            x = le_zip(zipfile.ZipFile(z), rf'BLC_4_{ym}')
-            x = x[x.TP_APLIC.str.contains(r'deb.ntur', case=False, na=False) & x.CD_ATIVO.notna()]
+            x = le_zip(zipfile.ZipFile(z), rf'BLC_4_{ym if m.year >= 2023 else m.year}\.csv')   # antes de 2023: 1 arquivo por ano
+            x = x[x.TP_APLIC.str.contains(r'deb.ntur', case=False, na=False) & x.CD_ATIVO.notna() & x.DT_COMPTC.str.startswith(str(m))]
             q, v = pd.to_numeric(x.QT_POS_FINAL, errors='coerce'), pd.to_numeric(x.VL_MERC_POS_FINAL, errors='coerce')
             u = pd.DataFrame({'codigo': x.CD_ATIVO.str.strip().str.upper(), 'pu': v / q})[(q > 0) & (v > 0)]
             par = pu_par_mes(m)
@@ -228,7 +233,7 @@ def cda(codigos):
             print(f'\r  CDA {m}', end='', flush=True)
         out.append(pd.read_parquet(f))
     print()
-    C = pd.concat(out); C = C[C.codigo.isin(codigos)]
+    C = pd.concat(out, ignore_index=True); C = C[C.codigo.isin(codigos)]
     C['data'] = pd.PeriodIndex(C.m, freq='M').to_timestamp(how='end').normalize()
     return C.assign(duration_anos=np.nan, data_publicacao=C.data + pd.Timedelta(days=LAG_CDA))[['data', 'codigo', 'pct_par', 'duration_anos', 'data_publicacao']]
 
@@ -333,32 +338,53 @@ def atualiza(fonte=None):
     T = MD.le_tabelas(fonte)
     if 'EXMP11' in set(T.get('cadastro_debentures', pd.DataFrame(columns=['codigo'])).codigo):
         T = {}                                          # exemplo (linhas fictícias): começa do zero
-    passo = lambda nome: print(f'{pd.Timestamp.now():%H:%M} {nome}', flush=True)
-    # toda rodada (barato): ANBIMA, B3
-    passo('ANBIMA'); A = anbima()
-    T['marcas_diarias'] = junta(T.get('marcas_diarias'), A[['codigo', 'data', 'pct', 'pu']], ['codigo', 'data'])
-    passo('B3')
-    neg = T.get('negocios'); desde = pd.to_datetime(neg.data).max() + pd.Timedelta(days=1) if neg is not None and len(neg) else INICIO
-    T['negocios'] = junta(neg, negocios(desde), ['data', 'codigo'])
-    # 1x por dia (pesado): SND, CVM, Yahoo, BCB
-    if estado.get('pesado') != str(HOJE.date()):
-        passo('SND'); cad, car, flx = snd()
-        T['cadastro_debentures'], T['snd_caracteristicas'], T['fluxos_pagamento'] = cad, car, flx
-        cods = set(cad.codigo[cad.indexador.str.contains('DI|IPCA', na=False)]); raizes = set(MD.raiz(cad.cnpj_emissor))
-        passo('CVM CDA'); C = cda(cods)
+    falhas = []
+
+    def passo(nome, f):                                  # uma fonte que falha não derruba as outras
+        print(f'{pd.Timestamp.now():%H:%M} {nome}', flush=True)
+        try:
+            f()
+        except Exception as e:
+            falhas.append(nome); print(f'  {nome} falhou ({type(e).__name__}: {e}); fica o que já tinha', flush=True)
+
+    def anb():
+        T['_A'] = anbima(); T['marcas_diarias'] = junta(T.get('marcas_diarias'), T['_A'][['codigo', 'data', 'pct', 'pu']], ['codigo', 'data'])
+
+    def b3():
+        neg = T.get('negocios'); desde = pd.to_datetime(neg.data).max() + pd.Timedelta(days=1) if neg is not None and len(neg) else INICIO
+        T['negocios'] = junta(neg, negocios(desde), ['data', 'codigo'])
+
+    def snd_():
+        T['cadastro_debentures'], T['snd_caracteristicas'], T['fluxos_pagamento'] = snd()
+
+    def precos():
+        cad = T['cadastro_debentures']; C = cda(set(cad.codigo[cad.indexador.str.contains('DI|IPCA', na=False)]))
+        A = T.get('_A', pd.DataFrame(columns=['codigo', 'data', 'pct', 'dur']))
         m = A.assign(m=A.data.dt.to_period('M')).sort_values('data').groupby(['codigo', 'm']).last().reset_index()
         P = pd.DataFrame({'data': m.data, 'codigo': m.codigo, 'pct_par': m.pct, 'duration_anos': m.dur, 'data_publicacao': m.data})
         tem = set(zip(P.codigo, P.data.dt.to_period('M')))
         C = C[[k not in tem for k in zip(C.codigo, C.data.dt.to_period('M'))]]        # ANBIMA no mês: usa a ANBIMA
         T['precos_debentures'] = junta(T.get('precos_debentures'), pd.concat([P, C]), ['codigo', 'data'], manter_velho=True)
-        passo('CVM IPE'); T['ipe_eventos'], T['assembleias'] = ipe()
-        passo('CVM FCA'); T['mapa_emissor_acao'] = mapa_acoes(raizes)
-        passo('CVM ITR/DFP'); T['balancos'] = balancos(raizes)
-        passo('Yahoo'); T['precos_acoes'] = acoes(T['mapa_emissor_acao'].ticker); T['fatores'] = fatores()
-        passo('BCB'); c = sgs(4389); T['cdi'] = pd.DataFrame({'data': c.index, 'cdi': c.values})
-        estado['pesado'] = str(HOJE.date())
-    passo(f'gravando {fonte}'); MD.grava_tabelas(fonte, T)
+
+    raizes = lambda: set(MD.raiz(T['cadastro_debentures'].cnpj_emissor))
+    grava = lambda: MD.grava_tabelas(fonte, {k: v for k, v in T.items() if not k.startswith('_')})
+    # toda rodada (barato): ANBIMA, B3 -- grava logo, para não perder o que já baixou
+    passo('ANBIMA', anb); passo('B3', b3); grava()
+    # 1x por dia (pesado): SND, CVM, Yahoo, BCB
+    if estado.get('pesado') != str(HOJE.date()):
+        passo('SND', snd_)
+        passo('CVM CDA', precos); grava()
+        passo('CVM IPE', lambda: T.update(zip(['ipe_eventos', 'assembleias'], ipe())))
+        passo('CVM FCA', lambda: T.update(mapa_emissor_acao=mapa_acoes(raizes())))
+        passo('CVM ITR/DFP', lambda: T.update(balancos=balancos(raizes())))
+        passo('Yahoo', lambda: T.update(precos_acoes=acoes(T['mapa_emissor_acao'].ticker), fatores=fatores()))
+        passo('BCB', lambda: T.update(cdi=(lambda c: pd.DataFrame({'data': c.index, 'cdi': c.values}))(sgs(4389))))
+        if not falhas:
+            estado['pesado'] = str(HOJE.date())          # com falha: tenta de novo na próxima rodada
+    print(f'{pd.Timestamp.now():%H:%M} gravando {fonte}', flush=True); grava(); T.pop('_A', None)
     fe.write_text(json.dumps(estado))
+    if falhas:
+        print('  falharam: ' + ', '.join(falhas))
     print('  ' + ' | '.join(f'{k} {len(v):,}' for k, v in T.items() if v is not None))
 
 
