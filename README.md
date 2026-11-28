@@ -64,7 +64,8 @@ python modelo_debentures.py                # começa agora e fica rodando (Ctrl+
   Depois é incremental: ANBIMA e B3 a cada rodada, o resto 1x por dia.
 - **ANBIMA só deixa ~5 dias úteis no ar**: o histórico diário vai se formando em `cache/anbima/` a partir do dia em que você
   começa. Se tiver arquivos `dbAAMMDD.txt` antigos, copie-os para lá. Enquanto não houver histórico ANBIMA, o preço mensal
-  vem das marcas dos fundos (CVM), e o alerta diário fica mais fraco.
+  vem das marcas dos fundos (CVM). O alerta diário só roda com ~1 ano e 2 meses (292 dias úteis) de marcas ANBIMA; até lá
+  ele é pulado (aviso no log) e o modelo mensal roda normalmente.
 - Linhas que você puser à mão em `precos_debentures` e `ratings` são mantidas pela coleta.
 
 > Se seus dados tiverem informação de uso restrito, não faça commit: aponte `FONTE` / `--dados` para fora da pasta do repositório

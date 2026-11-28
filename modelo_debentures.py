@@ -788,9 +788,13 @@ def roda(backtest_tambem=False):
             if backtest_tambem:
                 backtest(P, C)
             lista(D, P, C, diario)
-            if (DADOS / 'marcas_diarias.parquet').exists():
-                print('\n--- ALERTA DIÁRIO')
-                A = pd.read_parquet(DADOS / 'marcas_diarias.parquet')
+            A = pd.read_parquet(DADOS / 'marcas_diarias.parquet') if (DADOS / 'marcas_diarias.parquet').exists() else None
+            dias = 0 if A is None else A.data.nunique()
+            print('\n--- ALERTA DIÁRIO')
+            if dias < 252 + H:
+                print(f'  pulado: precisa de ~{252 + H} dias de marcas ANBIMA (tem {dias}). O histórico vai se formando a cada '
+                      'rodada; para ter já, copie arquivos dbAAMMDD.txt antigos para cache/anbima/')
+            else:
                 N = pd.read_csv(DADOS / 'negocios.csv', sep=';', decimal=',', parse_dates=['data'])
                 E = pd.read_csv(DADOS / 'ipe_eventos.csv', sep=';', dtype={'root': str}, parse_dates=['data'])
                 X = painel_diario(A, N, E, score_mensal())
