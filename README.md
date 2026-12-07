@@ -72,3 +72,7 @@ python modelo_debentures.py                # começa agora e fica rodando (Ctrl+
 > (`cache/`, `dados/`, `saida/` e qualquer outro `.xlsx`/`.parquet` já estão no `.gitignore`).
 
 Resultados são backtests, não recomendação de investimento.
+
+## Piloto com 10 debêntures
+
+Versão pequena, com 3 abas e preço justo pelos papéis do mesmo emissor: pasta [`piloto`](piloto/).
