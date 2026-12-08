@@ -6,3 +6,5 @@ __pycache__/
 *.parquet
 *.xlsx
 !dados_debentures.xlsx
+*.duckdb
+*.duckdb.wal

@@ -14,6 +14,8 @@ dados públicos, atualiza os dados e roda os dois modelos — sem você mexer em
 (`dados_debentures/cadastro_debentures.parquet`, ...). Parquet é mais rápido e não tem o limite de 1.048.576 linhas do
 Excel — use para o histórico completo. Escolha em `FONTE`, no topo do `modelo_debentures.py`, ou com `--dados`.
 
+**Como o modelo foi feito** (dados, variáveis, modelos, resultados) e **como refazer em SQL**: pasta [`como_funciona`](como_funciona/).
+
 ## O que sai (`saida/`)
 
 - `lista_risco_AAAA-MM.csv` — **mensal**: ranking de risco de cada debênture cair > 5% além das parecidas (mesmo indexador
